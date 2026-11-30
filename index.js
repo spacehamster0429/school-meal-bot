@@ -375,11 +375,11 @@ const createMealPaginationRow = (nonce, page, totalPages) => {
   );
 };
 
-const createTomorrowMealRow = (nonce) => {
+const createMealNavigationRow = (nonce, day) => {
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder()
-      .setCustomId(`meal_tomorrow:${nonce}`)
-      .setLabel('내일 급식 보기')
+      .setCustomId(`meal_day:${nonce}:${day}`)
+      .setLabel(day === 'tomorrow' ? '내일 급식 보기' : '오늘 급식 보기')
       .setStyle(ButtonStyle.Primary),
   );
 };
@@ -437,6 +437,15 @@ const createSingleMealReplyContent = (schoolName, formattedDate, baseDate = getK
   return `${escapeDiscordText(schoolName, 180)}의 ${dateLabel} 급식입니다.`;
 };
 
+const createSingleMealReply = ({ schoolName, date, meals, components, baseDate }) => ({
+  content: meals.length > 0
+    ? createSingleMealReplyContent(schoolName, date, baseDate)
+    : `${parseDateString(date)}에는 ${escapeDiscordText(schoolName)}의 급식 정보가 없습니다.`,
+  embeds: meals.length > 0 ? [createSingleMealEmbed(schoolName, meals)] : [],
+  components,
+  allowedMentions: { parse: [] },
+});
+
 const createUserInfoReplyContent = (user) => {
   if (!user) {
     return [
@@ -457,21 +466,24 @@ const createUserInfoReplyContent = (user) => {
   ].join('\n');
 };
 
-const createTomorrowMealNavigation = ({ userId, officeCode, schoolCode, schoolName }) => {
-  const tomorrow = getKoreanToday();
-  tomorrow.setDate(tomorrow.getDate() + 1);
-
+const createMealNavigation = ({ userId, officeCode, schoolCode, schoolName, baseDate }) => {
   const nonce = crypto.randomBytes(6).toString('hex');
   pendingMealNavigation.set(nonce, {
     userId,
     officeCode,
     schoolCode,
     schoolName,
-    date: formatDate(tomorrow),
+    baseDate,
+    dates: {
+      today: formatDate(baseDate),
+      tomorrow: parseMealDateOption('내일', baseDate).date,
+    },
+    nextDay: 'tomorrow',
+    updating: false,
     expiresAt: Date.now() + MEAL_NAV_TTL_MS,
   });
 
-  return createTomorrowMealRow(nonce);
+  return createMealNavigationRow(nonce, 'tomorrow');
 };
 
 const cleanupExpiredEntries = () => {
@@ -690,9 +702,8 @@ const parseCustomDate = (dateOption, baseDate = getKoreanToday()) => {
   return `${yearText}${monthText}${dayText}`;
 };
 
-const parseMealDateOption = (dateOption) => {
+const parseMealDateOption = (dateOption, today = getKoreanToday()) => {
   const option = String(dateOption || '오늘').trim();
-  const today = getKoreanToday();
 
   if (option === '이번주') {
     const dayOfWeek = today.getDay();
@@ -889,8 +900,9 @@ client.on(Events.InteractionCreate, async interaction => {
         schoolName = user.school_name;
       }
 
-      const dateOption = interaction.options.getString('날짜') || '오늘';
-      const parsedDateOption = parseMealDateOption(dateOption);
+      const dateOption = interaction.options.getString('날짜');
+      const baseDate = getKoreanToday();
+      const parsedDateOption = parseMealDateOption(dateOption, baseDate);
 
       if (!parsedDateOption) {
         return interaction.editReply('날짜는 `오늘`, `내일`, `모레`, `이번주`, `이번달`, `20260521` 또는 `5월 21일` 형식으로 입력해주세요.');
@@ -946,34 +958,20 @@ client.on(Events.InteractionCreate, async interaction => {
           });
 
         } else {
-          const formattedDate = parsedDateOption.date;
-          const meals = await getMeals(officeCode, schoolCode, formattedDate);
-          const isToday = formattedDate === formatDate(getKoreanToday());
+          const { date } = parsedDateOption;
+          const meals = await getMeals(officeCode, schoolCode, date);
+          const isToday = date === formatDate(baseDate);
           const components = isToday
-            ? [createTomorrowMealNavigation({
+            ? [createMealNavigation({
               userId: interaction.user.id,
               officeCode,
               schoolCode,
               schoolName,
+              baseDate,
             })]
             : [];
 
-          if (meals.length === 0) {
-            return interaction.editReply({
-              content: `${parseDateString(formattedDate)}에는 ${escapeDiscordText(schoolName)}의 급식 정보가 없습니다.`,
-              components,
-              allowedMentions: { parse: [] },
-            });
-          }
-
-          const embed = createSingleMealEmbed(schoolName, meals);
-
-          await interaction.editReply({
-            content: createSingleMealReplyContent(schoolName, formattedDate),
-            embeds: [embed],
-            components,
-            allowedMentions: { parse: [] },
-          });
+          await interaction.editReply(createSingleMealReply({ schoolName, date, meals, components, baseDate }));
         }
       } catch (error) {
         console.error('급식 처리 오류:', error.message);
@@ -1076,10 +1074,10 @@ client.on(Events.InteractionCreate, async interaction => {
       });
     }
 
-    if (interaction.customId.startsWith('meal_tomorrow:')) {
+    if (interaction.customId.startsWith('meal_day:')) {
       cleanupExpiredEntries();
 
-      const [, nonce] = interaction.customId.split(':');
+      const [, nonce, day] = interaction.customId.split(':');
       const navigation = pendingMealNavigation.get(nonce);
 
       if (!navigation) {
@@ -1098,34 +1096,37 @@ client.on(Events.InteractionCreate, async interaction => {
         });
       }
 
-      await interaction.deferUpdate();
+      if (navigation.updating || day !== navigation.nextDay) {
+        return interaction.deferUpdate();
+      }
 
+      navigation.updating = true;
       try {
-        const meals = await getMeals(navigation.officeCode, navigation.schoolCode, navigation.date);
-        pendingMealNavigation.delete(nonce);
+        await interaction.deferUpdate();
+        const { officeCode, schoolCode, schoolName, baseDate } = navigation;
+        const date = navigation.dates[day];
+        const nextDay = day === 'tomorrow' ? 'today' : 'tomorrow';
+        const meals = await getMeals(officeCode, schoolCode, date);
 
-        if (meals.length === 0) {
-          return interaction.editReply({
-            content: `${parseDateString(navigation.date)}에는 ${escapeDiscordText(navigation.schoolName)}의 급식 정보가 없습니다.`,
-            embeds: [],
-            components: [],
+        await interaction.editReply(createSingleMealReply({
+          schoolName,
+          date,
+          meals,
+          components: [createMealNavigationRow(nonce, nextDay)],
+          baseDate,
+        }));
+        navigation.nextDay = nextDay;
+      } catch (error) {
+        console.error('급식 날짜 이동 처리 오류:', error.message);
+        if (interaction.deferred) {
+          await interaction.followUp({
+            content: '급식 정보를 가져오는 중 오류가 발생했습니다. 잠시 후 버튼을 다시 눌러주세요.',
+            ...privateReplyOptions(interaction),
             allowedMentions: { parse: [] },
           });
         }
-
-        return interaction.editReply({
-          content: createSingleMealReplyContent(navigation.schoolName, navigation.date),
-          embeds: [createSingleMealEmbed(navigation.schoolName, meals)],
-          components: [],
-          allowedMentions: { parse: [] },
-        });
-      } catch (error) {
-        console.error('내일 급식 처리 오류:', error.message);
-        return interaction.editReply({
-          content: '내일 급식 정보를 가져오는 중 오류가 발생했습니다. 잠시 후 버튼을 다시 눌러주세요.',
-          components: [createTomorrowMealRow(nonce)],
-          allowedMentions: { parse: [] },
-        });
+      } finally {
+        navigation.updating = false;
       }
     } else if (interaction.customId.startsWith('meal_page:')) {
       cleanupExpiredEntries();
