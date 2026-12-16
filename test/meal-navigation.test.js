@@ -28,8 +28,9 @@ const setup = (getMeals) => {
       Client: class {
         once() {}
         on(event, handler) {
-          assert.equal(event, discord.Events.InteractionCreate);
-          handleInteraction = handler;
+          if (event === discord.Events.InteractionCreate) {
+            handleInteraction = handler;
+          }
         }
         login() {}
       },

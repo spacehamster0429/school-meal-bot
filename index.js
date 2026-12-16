@@ -42,6 +42,15 @@ const EMBED_FIELD_SAFE_LENGTH = 1000;
 const EMBED_TOTAL_SAFE_LENGTH = 5500;
 const DATE_SUGGESTIONS = ['오늘', '내일', '모레', '이번주', '이번달'];
 const STATUS_MESSAGE = '맛있는 급식이 나오길 비는중..';
+const PRESENCE_REFRESH_INTERVAL_MS = 30 * 60 * 1000;
+const createBotPresence = () => ({
+  status: 'online',
+  activities: [{
+    name: 'Custom Status',
+    state: STATUS_MESSAGE,
+    type: ActivityType.Custom,
+  }],
+});
 const USER_INSTALL_INTEGRATION_TYPE = 1;
 const DISCORD_WEBHOOK_PING_TYPE = 0;
 const DISCORD_WEBHOOK_EVENT_TYPE = 1;
@@ -74,12 +83,35 @@ const paginatedMealViews = new Map();
 const pendingInstallWelcomeUserIds = new Set();
 let eventWebhookServer = null;
 let healthServer = null;
+let presenceRefreshTimer = null;
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.DirectMessages],
   partials: [Partials.Channel],
   allowedMentions: { parse: [] },
+  presence: createBotPresence(),
 });
+
+const applyBotPresence = (targetClient = client) => {
+  if (!targetClient?.user) return false;
+  try {
+    targetClient.user.setPresence(createBotPresence());
+    return true;
+  } catch (error) {
+    console.warn('Failed to update Discord presence:', error.message);
+    return false;
+  }
+};
+
+const startPresenceRefresh = () => {
+  if (presenceRefreshTimer) clearInterval(presenceRefreshTimer);
+  presenceRefreshTimer = setInterval(() => {
+    if (client.isReady()) {
+      applyBotPresence(client);
+    }
+  }, PRESENCE_REFRESH_INTERVAL_MS);
+  presenceRefreshTimer.unref?.();
+};
 
 const isApplicationReady = () => {
   if (!client.isReady() || !db.open) return false;
@@ -654,18 +686,20 @@ const startDiscordEventWebhookServer = () => {
 };
 
 client.once(Events.ClientReady, readyClient => {
-  readyClient.user.setPresence({
-    status: 'online',
-    activities: [{
-      name: STATUS_MESSAGE,
-      state: STATUS_MESSAGE,
-      type: ActivityType.Custom,
-    }],
-  });
+  applyBotPresence(readyClient);
+  startPresenceRefresh();
 
   flushPendingInstallWelcomeMessages();
 
   console.log(`Ready! Logged in as ${readyClient.user.tag}`);
+});
+
+client.on(Events.ShardReady, () => {
+  applyBotPresence(client);
+});
+
+client.on(Events.ShardResume, () => {
+  applyBotPresence(client);
 });
 
 // 날짜 포맷 함수 (YYYYMMDD)
@@ -1195,6 +1229,10 @@ const shutdown = async (signal) => {
   forceExit.unref();
 
   try {
+    if (presenceRefreshTimer) {
+      clearInterval(presenceRefreshTimer);
+      presenceRefreshTimer = null;
+    }
     client.destroy();
     await Promise.all([
       closeHealthServer(eventWebhookServer),
